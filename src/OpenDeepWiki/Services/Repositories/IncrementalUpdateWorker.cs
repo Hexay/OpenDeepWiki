@@ -12,6 +12,8 @@ namespace OpenDeepWiki.Services.Repositories;
 /// </summary>
 public class IncrementalUpdateWorker : BackgroundService
 {
+    private static readonly TimeSpan MaxFailedUpdatePause = TimeSpan.FromHours(24);
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<IncrementalUpdateWorker> _logger;
     private readonly IncrementalUpdateOptions _options;
@@ -514,6 +516,11 @@ public class IncrementalUpdateWorker : BackgroundService
                     continue;
                 }
 
+                if (await IsFailedUpdatePausedAsync(context, repository, branch, remoteCommitId, stoppingToken))
+                {
+                    continue;
+                }
+
                 CreateScheduledTask(context, repository, branch, branch.LastCommitId, remoteCommitId);
                 saveChanges = true;
             }
@@ -533,6 +540,67 @@ public class IncrementalUpdateWorker : BackgroundService
                 "Failed to create scheduled update tasks. Repository: {Org}/{Repo}",
                 repository.OrgName, repository.RepoName);
         }
+    }
+
+    /// <summary>
+    /// Spaces out scheduled attempts at an update that keeps failing: after n failures between the same two
+    /// commits the next attempt waits about 2^(n-1) check intervals, up to <see cref="MaxFailedUpdatePause"/>.
+    /// New commits and changed AI settings start the count again; manual triggers never get here.
+    /// </summary>
+    private async Task<bool> IsFailedUpdatePausedAsync(
+        IContext context,
+        Repository repository,
+        RepositoryBranch branch,
+        string remoteCommitId,
+        CancellationToken stoppingToken)
+    {
+        // Provider and model rows are no help here: the preset seeder touches their UpdatedAt on every start.
+        var settingsChangedAt = await context.SystemSettings
+            .Where(s => !s.IsDeleted && s.Category == "ai")
+            .MaxAsync(s => s.UpdatedAt, stoppingToken);
+
+        var failures = await context.IncrementalUpdateTasks
+            .AsNoTracking()
+            .Where(t => !t.IsDeleted &&
+                        t.RepositoryId == repository.Id &&
+                        t.BranchId == branch.Id &&
+                        t.Status == IncrementalUpdateStatus.Failed &&
+                        t.PreviousCommitId == branch.LastCommitId &&
+                        t.TargetCommitId == remoteCommitId &&
+                        t.CompletedAt != null &&
+                        (settingsChangedAt == null || t.StartedAt > settingsChangedAt))
+            .OrderByDescending(t => t.CompletedAt)
+            .Select(t => new { t.CompletedAt, t.ErrorMessage })
+            .ToListAsync(stoppingToken);
+
+        if (failures.Count == 0)
+        {
+            return false;
+        }
+
+        // One interval has already passed when a check runs, so only the additional ones are waited for.
+        var intervalMinutes = Math.Max(
+            repository.UpdateIntervalMinutes ?? _options.DefaultUpdateIntervalMinutes,
+            _options.MinUpdateIntervalMinutes);
+        var pauseMinutes = Math.Min(
+            intervalMinutes * (Math.Pow(2, failures.Count - 1) - 1),
+            MaxFailedUpdatePause.TotalMinutes);
+        var nextAttemptAt = failures[0].CompletedAt!.Value.AddMinutes(pauseMinutes);
+        if (nextAttemptAt <= DateTime.UtcNow)
+        {
+            return false;
+        }
+
+        _logger.LogWarning(
+            "Scheduled update paused after {Failures} failed attempts at the same commit. Repository: {Org}/{Repo}, Branch: {Branch}, TargetCommit: {TargetCommit}, NextAttemptAfter: {NextAttemptAt:u}. A manual update runs right away; new commits or changed AI settings end the pause at the next check. LastError: {LastError}",
+            failures.Count,
+            repository.OrgName,
+            repository.RepoName,
+            branch.BranchName,
+            remoteCommitId,
+            nextAttemptAt,
+            failures[0].ErrorMessage);
+        return true;
     }
 
     private void NormalizeSnapshotBaseline(

@@ -209,6 +209,65 @@ public class IncrementalUpdateWorkerTests
         Assert.Single(await context.IncrementalUpdateTasks.ToListAsync());
     }
 
+    [Theory]
+    [InlineData(1, 1, true)]
+    [InlineData(2, 59, false)]
+    [InlineData(2, 61, true)]
+    [InlineData(4, 419, false)]
+    [InlineData(4, 421, true)]
+    [InlineData(30, 1439, false)]
+    [InlineData(30, 1441, true)]
+    public async Task CheckScheduledUpdatesAsync_WhenSameUpdateKeepsFailing_SpacesOutAttempts(
+        int failures,
+        int minutesSinceLastFailure,
+        bool expectsNewTask)
+    {
+        using var context = CreateContext();
+        var branch = SeedFailedUpdates(context, failures, minutesSinceLastFailure);
+        await context.SaveChangesAsync();
+
+        await CheckScheduledUpdatesAsync(context, branch, "new-sha");
+
+        Assert.Equal(expectsNewTask, await HasPendingTaskAsync(context));
+        Assert.True((await context.Repositories.SingleAsync()).LastUpdateCheckAt > DateTime.UtcNow.AddMinutes(-1));
+    }
+
+    [Fact]
+    public async Task CheckScheduledUpdatesAsync_WhenNewCommitArrives_IgnoresEarlierFailures()
+    {
+        using var context = CreateContext();
+        var branch = SeedFailedUpdates(context, failures: 10, minutesSinceLastFailure: 1);
+        await context.SaveChangesAsync();
+
+        await CheckScheduledUpdatesAsync(context, branch, "newer-sha");
+
+        Assert.True(await HasPendingTaskAsync(context));
+    }
+
+    [Theory]
+    [InlineData("ai", true)]
+    [InlineData("general", false)]
+    public async Task CheckScheduledUpdatesAsync_WhenSettingsChangedAfterFailures_OnlyAiSettingsEndThePause(
+        string category,
+        bool expectsNewTask)
+    {
+        using var context = CreateContext();
+        var branch = SeedFailedUpdates(context, failures: 10, minutesSinceLastFailure: 2);
+        context.SystemSettings.Add(new SystemSetting
+        {
+            Id = Guid.NewGuid().ToString(),
+            Key = "WIKI_CONTENT_MODEL_ID",
+            Value = "larger-model",
+            Category = category,
+            UpdatedAt = DateTime.UtcNow.AddMinutes(-1)
+        });
+        await context.SaveChangesAsync();
+
+        await CheckScheduledUpdatesAsync(context, branch, "new-sha");
+
+        Assert.Equal(expectsNewTask, await HasPendingTaskAsync(context));
+    }
+
     [Fact]
     public async Task CheckScheduledUpdatesAsync_IgnoresSoftDeletedRepositoryAndBranch()
     {
@@ -320,6 +379,48 @@ public class IncrementalUpdateWorkerTests
         var task = (Task?)method!.Invoke(worker, [context, gitPlatformService, analyzer, CancellationToken.None]);
         Assert.NotNull(task);
         await task!;
+    }
+
+    private static Task CheckScheduledUpdatesAsync(TestDbContext context, RepositoryBranch branch, string remoteCommitId)
+    {
+        var analyzer = new Mock<IRepositoryAnalyzer>(MockBehavior.Strict);
+        analyzer
+            .Setup(x => x.GetRemoteBranchHeadCommitAsync(
+                It.IsAny<Repository>(), branch.BranchName, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(remoteCommitId);
+
+        return InvokeCheckScheduledUpdatesAsync(
+            CreateWorker(), context, Mock.Of<IGitPlatformService>(), analyzer.Object);
+    }
+
+    private static Task<bool> HasPendingTaskAsync(TestDbContext context)
+    {
+        return context.IncrementalUpdateTasks.AnyAsync(t => t.Status == IncrementalUpdateStatus.Pending);
+    }
+
+    private static RepositoryBranch SeedFailedUpdates(TestDbContext context, int failures, int minutesSinceLastFailure)
+    {
+        var repository = SeedRepository(
+            context, updateIntervalMinutes: 60, lastUpdateCheckAt: DateTime.UtcNow.AddHours(-2));
+        var branch = SeedBranch(context, repository.Id, "main", "old-sha");
+        for (var i = 0; i < failures; i++)
+        {
+            var completedAt = DateTime.UtcNow.AddMinutes(-minutesSinceLastFailure).AddHours(-i);
+            context.IncrementalUpdateTasks.Add(new IncrementalUpdateTask
+            {
+                Id = Guid.NewGuid().ToString(),
+                RepositoryId = repository.Id,
+                BranchId = branch.Id,
+                PreviousCommitId = "old-sha",
+                TargetCommitId = "new-sha",
+                Status = IncrementalUpdateStatus.Failed,
+                ErrorMessage = "context_length_exceeded",
+                StartedAt = completedAt.AddMinutes(-1),
+                CompletedAt = completedAt
+            });
+        }
+
+        return branch;
     }
 
     private static TestDbContext CreateContext()
